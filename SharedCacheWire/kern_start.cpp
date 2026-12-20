@@ -112,11 +112,28 @@ static bool noteChunk(vnode_t vnode, uint64_t offset) {
     return added;
 }
 
+static bool isSharedCachePath(const char *path) {
+    return path[0] != '\0' && strstr(path, "dyld_shared_cache") != nullptr;
+}
+
 // Returns the UPL that keeps the chunk wired, or nullptr on failure.
-static upl_t wireChunk(vnode_t vnode, uint64_t offset) {
+// Sets *permanentSkip to true if the vnode is not a dyld shared cache file.
+static upl_t wireChunk(vnode_t vnode, uint64_t offset, bool *permanentSkip) {
     // Serialised by wireLock.
     static uint8_t buffer[compressionChunk];
     int resid = 0;
+
+    char path[PATH_MAX] {};
+    int pathLength = sizeof(path);
+    if (vn_getpath(vnode, path, &pathLength) != 0)
+        path[0] = '\0';
+
+    if (!isSharedCachePath(path)) {
+        SYSLOG(MODULE_SHORT, "skipping non-shared-cache file %s (offset 0x%llx)",
+               path[0] ? path : "<unknown>", static_cast<unsigned long long>(offset));
+        if (permanentSkip) *permanentSkip = true;
+        return nullptr;
+    }
 
     // Reading through the file still works where a page fault fails, and it
     // brings the whole chunk into the page cache before it is wired.
@@ -151,10 +168,6 @@ static upl_t wireChunk(vnode_t vnode, uint64_t offset) {
         return nullptr;
     }
 
-    char path[PATH_MAX] {};
-    int pathLength = sizeof(path);
-    if (vn_getpath(vnode, path, &pathLength) != 0)
-        path[0] = '\0';
     SYSLOG(MODULE_SHORT, "wired chunk at 0x%llx of %s",
            static_cast<unsigned long long>(offset), path);
     return upl;
@@ -188,11 +201,14 @@ static void wireChunks(thread_call_param_t, thread_call_param_t) {
             continue;
         }
 
-        chunk.upl = wireChunk(chunk.vnode, chunk.offset);
+        bool permanentSkip = false;
+        chunk.upl = wireChunk(chunk.vnode, chunk.offset, &permanentSkip);
         if (chunk.upl != nullptr) {
             // Keep the vnode, and with it the VM object the UPL points to.
             vnode_ref(chunk.vnode);
             chunk.state = ChunkState::Wired;
+        } else if (permanentSkip) {
+            chunk.state = ChunkState::Dropped;
         } else if (++chunk.attempts >= maxWireAttempts) {
             SYSLOG(MODULE_SHORT, "giving up on chunk at 0x%llx after %u attempts",
                    static_cast<unsigned long long>(chunk.offset), chunk.attempts);
